@@ -367,6 +367,18 @@ footer{color:var(--muted);font-size:13px;text-align:center;padding:10px 0 30px}
   </form>
 </dialog>
 
+<!-- Importar de Excel -->
+<dialog id="importDlg">
+  <form class="dlg" method="dialog" novalidate>
+    <h3>Importar de Excel</h3>
+    <p>Escolhe um ficheiro .xlsx, .xls ou .csv. A app procura colunas como «Para quem», «Presente», «Preço», «Loja» e «Nota». Se não houver cabeçalhos, lê a primeira coluna como destinatário e a segunda como preço.</p>
+    <input type="file" id="fImport" accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv">
+    <div id="importPreview"></div>
+    <div class="err" id="importErr"></div>
+    <div class="actions"><button class="btn ghost" type="button" data-action="close">Cancelar</button><button class="btn primary" type="button" data-action="doImport" id="importBtn" disabled>Importar</button></div>
+  </form>
+</dialog>
+
 <!-- Confirmação -->
 <dialog id="confirmDlg">
   <form class="dlg" method="dialog" novalidate>

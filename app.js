@@ -53,7 +53,7 @@ const S = {
   gifts: {}, giftUnsubs: new Map(), photos: {},
   filterR: "", filterS: "all", open: new Set(), confirmDel: null,
   editing: null, buying: null, photo: { data: null, thumb: null, removed: false },
-  signup: false, creating: false, installEvt: null
+  signup: false, creating: false, installEvt: null, importItems: null
 };
 const uid = () => S.user && S.user.uid;
 const myName = () => (S.user && (S.user.displayName || (S.user.email || "").split("@")[0])) || "Eu";
@@ -62,7 +62,9 @@ const isOwner = () => { const l = curList(); return !!(l && l.ownerUid === uid()
 const memberName = id => id === uid() ? "ti" : ((curList() && curList().names && curList().names[id]) || "alguém");
 const allGifts = () => Object.values(S.gifts).flat();
 const myRecipient = () => S.recipients.find(r => r.uid && r.uid === uid()) || null;
-const recByKey = k => S.recipients.find(r => r.key === k);
+// Chave de um nome de destinatário: ignora maiúsculas e espaços, mas não acentos (Avô ≠ Avó).
+const rkey = s => String(s || "").normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
+const recByKey = k => S.recipients.find(r => rkey(r.name) === k);
 const giftRef = (rid, gid) => doc(db, "lists", S.cur, "recipients", rid, "gifts", gid);
 const photoRef = (rid, gid) => doc(db, "lists", S.cur, "recipients", rid, "photos", gid);
 
@@ -328,8 +330,8 @@ function giftHtml(g) {
 
 function gateHtml() {
   const free = S.recipients.filter(r => !r.uid).sort((a, b) => a.name.localeCompare(b.name, "pt"));
-  const mine = norm(myName());
-  const exists = free.some(r => r.key === mine) || S.recipients.some(r => r.key === mine);
+  const mine = rkey(myName());
+  const exists = !!recByKey(mine);
   return `<div class="gate">
     <h3>Antes de veres a lista, diz-nos quem és</h3>
     <p>Assim escondemos as sugestões para ti e ninguém estraga a surpresa.</p>
@@ -363,7 +365,7 @@ async function linkMe(rid) {
 }
 async function addMe() {
   try {
-    await setDoc(doc(collection(db, "lists", S.cur, "recipients")), { name: myName(), key: norm(myName()), uid: uid(), createdAt: Date.now() });
+    await setDoc(doc(collection(db, "lists", S.cur, "recipients")), { name: myName(), key: rkey(myName()), uid: uid(), createdAt: Date.now() });
     toast("Pronto. O que sugerirem para ti fica escondido.");
   } catch (e) { fail(e); }
 }
@@ -383,10 +385,10 @@ function fillRecipientInputs() {
     `<option value="${esc(m)}">${esc(m === uid() ? myName() + " (eu)" : (l.names || {})[m] || "Sem nome")}</option>`).join("") : "");
 }
 function updateGiftHints() {
-  const k = norm($("#fRecipient").value), r = recByKey(k);
+  const k = rkey($("#fRecipient").value), r = recByKey(k);
   $("#linkField").classList.toggle("hidden", !k || !!r);
   const mr = myRecipient();
-  $("#selfHint").classList.toggle("hidden", !((mr && mr.key === k) || (!r && $("#fLink").value === uid())));
+  $("#selfHint").classList.toggle("hidden", !((mr && rkey(mr.name) === k) || (!r && $("#fLink").value === uid())));
 }
 function openGift(g) {
   S.editing = g ? { gid: g.id, rid: g.rid } : null;
@@ -432,11 +434,11 @@ async function saveGift() {
   const btn = $("#saveGiftBtn"); btn.disabled = true; $("#giftErr").textContent = "";
   try {
     // 1. Destinatário (cria-o se ainda não existir).
-    let rec = recByKey(norm(recName));
+    let rec = recByKey(rkey(recName));
     if (!rec) {
       const ref = doc(collection(db, "lists", S.cur, "recipients"));
       const linkUid = $("#fLink").value || null;
-      await setDoc(ref, { name: recName, key: norm(recName), uid: linkUid, createdAt: Date.now() });
+      await setDoc(ref, { name: recName, key: rkey(recName), uid: linkUid, createdAt: Date.now() });
       rec = { id: ref.id, uid: linkUid };
     }
     const rid = rec.id;
@@ -534,6 +536,7 @@ function openMenu() {
   $("#menuItems").innerHTML = `
     <button class="btn" type="button" data-action="invite">Convidar pessoas</button>
     <button class="btn" type="button" data-action="people">Pessoas e destinatários</button>
+    <button class="btn" type="button" data-action="importXls">Importar de Excel</button>
     ${owner ? `<button class="btn" type="button" data-action="renameList">Mudar o nome da lista</button>` : ""}
     ${owner ? `<button class="btn danger" type="button" data-action="deleteList">Eliminar lista</button>` : `<button class="btn danger" type="button" data-action="leaveList">Sair da lista</button>`}`;
   $("#menuDlg").showModal();
@@ -606,6 +609,118 @@ async function confirmJoin() {
     await updateDoc(doc(db, "lists", joining.listId), { memberIds: arrayUnion(uid()), ["names." + uid()]: myName(), joinCode: joining.code });
     $("#joinDlg").close(); goList(joining.listId); joining = null;
   } catch (e) { $("#joinErr").textContent = e.code === "permission-denied" ? "Este convite já não é válido. Pede um link novo." : "Não foi possível entrar. Tenta outra vez."; }
+}
+
+/* ---------- Importar de Excel ---------- */
+const XLSX_URL = "https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js";
+let xlsxLoading = null;
+function loadXlsx() {
+  if (window.XLSX) return Promise.resolve(window.XLSX);
+  if (!xlsxLoading) xlsxLoading = new Promise((res, rej) => {
+    const s = document.createElement("script"); s.src = XLSX_URL;
+    s.onload = () => res(window.XLSX);
+    s.onerror = () => { xlsxLoading = null; rej(new Error("xlsx")); };
+    document.head.appendChild(s);
+  });
+  return xlsxLoading;
+}
+// Ordem importa: «Nome da loja» tem de ser loja, não destinatário.
+const IMPORT_COLS = [
+  ["store", ["loja"]],
+  ["price", ["preco", "valor", "orcamento", "custo"]],
+  ["name", ["presente", "sugestao", "ideia", "prenda", "artigo"]],
+  ["note", ["nota", "observ", "obs", "comentario"]],
+  ["recipient", ["para quem", "destinatario", "pessoa", "quem", "nome"]]
+];
+function detectCols(row) {
+  const map = {};
+  row.forEach((c, i) => {
+    const h = norm(c); if (!h) return;
+    for (const [k, keys] of IMPORT_COLS) if (!(k in map) && keys.some(x => h.includes(x))) { map[k] = i; break; }
+  });
+  return map;
+}
+async function readSheet(file) {
+  const X = await loadXlsx();
+  const wb = X.read(await file.arrayBuffer());
+  const rows = X.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: "" });
+  let start = 0, map = null;
+  for (let i = 0; i < Math.min(rows.length, 5); i++) { const m = detectCols(rows[i]); if ("recipient" in m) { map = m; start = i + 1; break; } }
+  if (!map) map = { recipient: 0, price: 1 };
+  const cell = (r, k, max) => map[k] == null ? "" : String(r[map[k]] ?? "").trim().slice(0, max);
+  const items = [];
+  for (const r of rows.slice(start)) {
+    const recipient = cell(r, "recipient", 60); if (!recipient) continue;
+    const p = parseMoney(cell(r, "price", 30));
+    items.push({ recipient, name: cell(r, "name", 120), price: Number.isFinite(p) ? p : 0, store: cell(r, "store", 80), note: cell(r, "note", 500) });
+  }
+  return items;
+}
+function openImport() {
+  $("#menuDlg").close();
+  S.importItems = null;
+  $("#fImport").value = ""; $("#importPreview").innerHTML = ""; $("#importErr").textContent = "";
+  $("#importBtn").disabled = true; $("#importBtn").textContent = "Importar";
+  $("#importDlg").showModal();
+}
+$("#fImport").addEventListener("change", async e => {
+  const f = e.target.files[0]; if (!f) return;
+  $("#importErr").textContent = ""; $("#importPreview").innerHTML = `<p class="hint">A ler o ficheiro…</p>`; $("#importBtn").disabled = true;
+  try {
+    const items = await readSheet(f);
+    if (!items.length) { $("#importPreview").innerHTML = ""; $("#importErr").textContent = "Não encontrei nenhuma linha com destinatário neste ficheiro."; return; }
+    S.importItems = items;
+    const people = new Set(items.map(i => rkey(i.recipient))).size;
+    const total = items.reduce((s, i) => s + i.price, 0);
+    const l = curList();
+    $("#importPreview").innerHTML = `<p class="hint" style="margin-top:12px">Encontrei <b>${items.length}</b> ${items.length === 1 ? "sugestão" : "sugestões"} para <b>${people}</b> ${people === 1 ? "pessoa" : "pessoas"}, com <b>${euro(total)}</b> previstos. Vão para a lista <b>${esc(l ? l.name : "")}</b>.</p>
+      <div class="rows">${items.slice(0, 5).map(i => `<div class="row"><span>${esc(i.recipient)}<small>${esc(i.name || "Sugestão por definir")}${i.store ? ", " + esc(i.store) : ""}</small></span><b>${euro(i.price)}</b></div>`).join("")}</div>
+      ${items.length > 5 ? `<p class="hint">e mais ${items.length - 5}.</p>` : ""}
+      ${allGifts().length ? `<p class="hint">Esta lista já tem sugestões. Se importares o mesmo ficheiro duas vezes, as linhas ficam repetidas.</p>` : ""}`;
+    $("#importBtn").disabled = false;
+  } catch (err) {
+    console.error(err);
+    $("#importPreview").innerHTML = "";
+    $("#importErr").textContent = err.message === "xlsx" ? "Não foi possível carregar o leitor de Excel. Verifica a ligação à internet." : "Não consegui ler este ficheiro. Experimenta guardá-lo como .xlsx ou .csv.";
+  }
+});
+async function doImport() {
+  const items = S.importItems; if (!items || !items.length) return;
+  const btn = $("#importBtn"); btn.disabled = true; btn.textContent = "A importar…";
+  const listId = S.cur;
+  try {
+    // 1. Destinatários que ainda não existem.
+    const recIds = new Map(S.recipients.map(r => [rkey(r.name), r.id]));
+    const rb = writeBatch(db); let newRecs = 0;
+    for (const it of items) {
+      const k = rkey(it.recipient);
+      if (recIds.has(k)) continue;
+      const ref = doc(collection(db, "lists", listId, "recipients"));
+      rb.set(ref, { name: it.recipient, key: k, uid: null, createdAt: Date.now() });
+      recIds.set(k, ref.id); newRecs++;
+    }
+    if (newRecs) await rb.commit();
+    // 2. Sugestões, em lotes.
+    let batch = writeBatch(db), inBatch = 0, n = 0;
+    const now = Date.now();
+    for (const it of items) {
+      const rid = recIds.get(rkey(it.recipient));
+      batch.set(doc(collection(db, "lists", listId, "recipients", rid, "gifts")), {
+        name: it.name, price: it.price, store: it.store, note: it.note, url: "",
+        hasPhoto: false, thumb: null, actual: null, done: false,
+        createdBy: uid(), createdAt: now - n, boughtBy: null, voters: []
+      });
+      n++;
+      if (++inBatch === 400) { await batch.commit(); batch = writeBatch(db); inBatch = 0; }
+    }
+    if (inBatch) await batch.commit();
+    $("#importDlg").close();
+    toast(n === 1 ? "1 sugestão importada." : `${n} sugestões importadas.`);
+  } catch (e) {
+    btn.disabled = false; btn.textContent = "Importar";
+    $("#importErr").textContent = "A importação parou a meio. Verifica a lista antes de tentares outra vez, para não repetir linhas.";
+    console.error(e);
+  }
 }
 
 /* ---------- Pessoas ---------- */
@@ -703,6 +818,8 @@ document.addEventListener("click", e => {
     case "shareInvite": shareInvite(); break;
     case "confirmJoin": confirmJoin(); break;
     case "people": openPeople(); break;
+    case "importXls": openImport(); break;
+    case "doImport": doImport(); break;
     case "removeMember": removeMember(b.dataset.uid); break;
     case "unlink": unlink(b.dataset.rid); break;
     case "identity": openIdentity(); break;
