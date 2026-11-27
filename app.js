@@ -688,19 +688,22 @@ async function doImport() {
   const items = S.importItems; if (!items || !items.length) return;
   const btn = $("#importBtn"); btn.disabled = true; btn.textContent = "A importar…";
   const listId = S.cur;
+  let done = 0;
   try {
     // 1. Destinatários que ainda não existem.
     const recIds = new Map(S.recipients.map(r => [rkey(r.name), r.id]));
-    const rb = writeBatch(db); let newRecs = 0;
+    let rb = writeBatch(db), inRb = 0;
     for (const it of items) {
       const k = rkey(it.recipient);
       if (recIds.has(k)) continue;
       const ref = doc(collection(db, "lists", listId, "recipients"));
       rb.set(ref, { name: it.recipient, key: k, uid: null, createdAt: Date.now() });
-      recIds.set(k, ref.id); newRecs++;
+      recIds.set(k, ref.id);
+      if (++inRb === 8) { await rb.commit(); rb = writeBatch(db); inRb = 0; }
     }
-    if (newRecs) await rb.commit();
-    // 2. Sugestões, em lotes.
+    if (inRb) await rb.commit();
+    // 2. Sugestões, em lotes pequenos: as regras do Firestore só permitem
+    //    verificar 20 documentos por lote, e cada sugestão verifica o seu destinatário.
     let batch = writeBatch(db), inBatch = 0, n = 0;
     const now = Date.now();
     for (const it of items) {
@@ -711,15 +714,17 @@ async function doImport() {
         createdBy: uid(), createdAt: now - n, boughtBy: null, voters: []
       });
       n++;
-      if (++inBatch === 400) { await batch.commit(); batch = writeBatch(db); inBatch = 0; }
+      if (++inBatch === 8) { await batch.commit(); batch = writeBatch(db); inBatch = 0; done = n; }
     }
     if (inBatch) await batch.commit();
     $("#importDlg").close();
     toast(n === 1 ? "1 sugestão importada." : `${n} sugestões importadas.`);
   } catch (e) {
     btn.disabled = false; btn.textContent = "Importar";
-    $("#importErr").textContent = "A importação parou a meio. Verifica a lista antes de tentares outra vez, para não repetir linhas.";
     console.error(e);
+    $("#importErr").textContent = (done
+      ? `A importação parou depois de ${done} sugestões. As restantes não entraram: verifica a lista antes de tentares outra vez, para não repetir linhas.`
+      : "Não foi possível importar. Nenhuma sugestão entrou, por isso podes tentar outra vez.") + (e && e.code ? ` (${e.code})` : "");
   }
 }
 

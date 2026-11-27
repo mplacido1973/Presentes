@@ -1,6 +1,6 @@
 // Service worker: guarda a app para abrir depressa e sem rede.
 // Os dados das listas ficam a cargo do Firestore (que também funciona offline).
-const VERSION = "presentes-v4";
+const VERSION = "presentes-v6";
 const SHELL = ["./", "./index.html", "./app.js", "./firebase-config.js", "./manifest.webmanifest",
   "./icon-192.png", "./icon-512.png", "./apple-touch-icon.png"];
 
@@ -24,7 +24,9 @@ self.addEventListener("fetch", e => {
   }
   if (url.origin !== location.origin) return;
   // Ficheiros da app: rede primeiro (para receber atualizações), cache se não houver rede.
-  e.respondWith(fetch(req).then(res => {
+  // cache: "no-cache" obriga a confirmar com o servidor, para as atualizações chegarem logo
+  // (o GitHub Pages diz aos browsers para guardarem os ficheiros 10 minutos).
+  e.respondWith(fetch(req, { cache: "no-cache" }).then(res => {
     if (res.ok) { const copy = res.clone(); caches.open(VERSION).then(c => c.put(req, copy)); }
     return res;
   }).catch(() => caches.match(req).then(r => r || caches.match("./index.html"))));
